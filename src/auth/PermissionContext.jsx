@@ -64,7 +64,7 @@ export function PermissionProvider({ children }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
-  const refreshPermissions = useCallback(async () => {
+  const refreshPermissions = useCallback(async ({ showLoading = true } = {}) => {
     const token = sessionStorage.getItem("sf_auth_token");
 
     if (!token) {
@@ -75,7 +75,9 @@ export function PermissionProvider({ children }) {
       return {};
     }
 
-    setLoading(true);
+    // Only show the blocking loader for the initial load or an explicit
+    // refresh that asks for it. Background refreshes won't cover the page.
+    if (showLoading) setLoading(true);
     setError(null);
 
     try {
@@ -92,36 +94,36 @@ export function PermissionProvider({ children }) {
       return permissionMap;
     } catch (err) {
       console.error("Failed to load permissions:", err);
-      setPermissions({});
-      setRole(null);
       setError(err);
+
+      // Keep previously loaded permissions during a background refresh
+      // failure. On the initial load, there is no trusted cache to retain.
+      if (showLoading) {
+        setPermissions({});
+        setRole(null);
+      }
 
       if (err?.response?.status === 401) {
         sessionStorage.removeItem("sf_auth_token");
         sessionStorage.removeItem("sf_auth_user");
         delete api.defaults.headers.common.Authorization;
+        setPermissions({});
+        setRole(null);
       }
 
       return null;
     } finally {
-      setLoading(false);
+      if (showLoading) setLoading(false);
     }
   }, []);
 
-  // Fetch once when the provider mounts, not on every route change.
+  // Fetch permissions once when the provider mounts (normally after login).
   useEffect(() => {
-    refreshPermissions();
+    refreshPermissions({ showLoading: true });
   }, [refreshPermissions]);
 
-  // Refresh permissions when the user returns to the browser tab.
-  useEffect(() => {
-    const onFocus = () => {
-      if (sessionStorage.getItem("sf_auth_token")) refreshPermissions();
-    };
-
-    window.addEventListener("focus", onFocus);
-    return () => window.removeEventListener("focus", onFocus);
-  }, [refreshPermissions]);
+  // Intentionally no window "focus" listener.
+  // Returning to the browser tab must not trigger a full-screen RBAC loader.
 
   const can = useCallback(
     (page, action = "view") =>
