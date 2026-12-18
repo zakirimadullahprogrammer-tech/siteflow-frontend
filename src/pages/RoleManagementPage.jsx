@@ -20,7 +20,6 @@ import {
   X,
   Check,
   AlertTriangle,
-  Plus,
   Mail,
   Clock,
   Sliders,
@@ -52,8 +51,6 @@ const STANDARD_MODULES = [
   { key: 'settings', label: 'Company Settings' },
 ];
 
-const STANDARD_ACTIONS = ['view', 'create', 'edit', 'delete', 'export'];
-
 const STATUS_FILTER_OPTIONS = [
   { value: 'ALL', label: 'All Statuses' },
   { value: 'ACTIVE', label: 'Active Roles' },
@@ -79,10 +76,44 @@ function formatDateTime(val) {
   });
 }
 
+function formatActionLabel(action = '') {
+  return String(action)
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+function extractPermissionRows(data) {
+  const candidates = [data?.permissions, data?.data?.permissions, data?.data, data?.items];
+  for (const value of candidates) if (Array.isArray(value)) return value;
+  if (Array.isArray(data?.grouped)) return data.grouped.flatMap((g) => g.permissions || []);
+  return [];
+}
+
+function permissionRowsToMap(rows, assignedOnly = false) {
+  const result = {};
+  rows.forEach((p) => {
+    if (assignedOnly && p.assigned !== true && p.is_assigned !== true) return;
+    const page = String(p.page_key ?? p.pageKey ?? '').trim().toLowerCase();
+    const action = String(p.permission_key ?? p.permissionKey ?? '').trim().toLowerCase();
+    if (!page || !action) return;
+    (result[page] ||= []).push(action);
+  });
+  Object.keys(result).forEach((key) => {
+    result[key] = [...new Set(result[key])];
+  });
+  return result;
+}
+
 function normalizePermissionsMap(rawPerms) {
-  if (!rawPerms || typeof rawPerms !== 'object' || Array.isArray(rawPerms)) {
-    return {};
+  if (!rawPerms) return {};
+  if (Array.isArray(rawPerms)) {
+    const hasAssignedFlag = rawPerms.some(
+      (p) => p && ('assigned' in p || 'is_assigned' in p)
+    );
+    return permissionRowsToMap(rawPerms, hasAssignedFlag);
   }
+  if (typeof rawPerms !== 'object') return {};
+
   const clean = {};
   Object.entries(rawPerms).forEach(([modKey, actions]) => {
     const normalizedMod = String(modKey || '').trim().toLowerCase();
@@ -101,25 +132,6 @@ function normalizePermissionsMap(rawPerms) {
     }
   });
   return clean;
-}
-
-function extractPermissionRows(data) {
-  const candidates = [data?.permissions, data?.data?.permissions, data?.data, data?.items];
-  for (const value of candidates) if (Array.isArray(value)) return value;
-  if (Array.isArray(data?.grouped)) return data.grouped.flatMap((g) => g.permissions || []);
-  return [];
-}
-function permissionRowsToMap(rows, assignedOnly = false) {
-  const result = {};
-  rows.forEach((p) => {
-    if (assignedOnly && p.assigned !== true && p.is_assigned !== true) return;
-    const page = String(p.page_key ?? p.pageKey ?? '').toLowerCase();
-    const action = String(p.permission_key ?? p.permissionKey ?? '').toLowerCase();
-    if (!page || !action) return;
-    (result[page] ||= []).push(action);
-  });
-  Object.keys(result).forEach((key) => { result[key] = [...new Set(result[key])]; });
-  return result;
 }
 
 function normalizeRoleRecord(raw = {}) {
@@ -188,8 +200,6 @@ export function RoleManagementPage({
     description: '',
     permissions: {},
   });
-  const [customModuleKey, setCustomModuleKey] = useState('');
-  const [customActionInputs, setCustomActionInputs] = useState({});
   const [submittingRole, setSubmittingRole] = useState(false);
 
   // Activate / Deactivate Confirmation -> PATCH /api/roles/:id/status
@@ -200,7 +210,7 @@ export function RoleManagementPage({
   const [deleteConfirmRole, setDeleteConfirmRole] = useState(null);
   const [deletingRole, setDeletingRole] = useState(false);
 
-  // Assigned Users & Role Assignment Modal -> GET /api/roles/:id/users & PATCH /api/users/:id/role
+  // Assigned Users & Role Assignment Modal -> GET /api/roles/:id/users
   const [assignedUsersRole, setAssignedUsersRole] = useState(null);
   const [assignedUsersList, setAssignedUsersList] = useState([]);
   const [loadingAssignedUsers, setLoadingAssignedUsers] = useState(false);
@@ -208,7 +218,7 @@ export function RoleManagementPage({
   const [allUsersDirectory, setAllUsersDirectory] = useState([]);
   const [loadingUsersDirectory, setLoadingUsersDirectory] = useState(false);
   const [selectedUserIdToAssign, setSelectedUserIdToAssign] = useState('');
-  const [assigningUserRole, setAssigningUserRole] = useState(false);
+  const [assigningUserRole] = useState(false);
 
   // Toast Notification
   const [toast, setToast] = useState(null);
@@ -310,6 +320,7 @@ export function RoleManagementPage({
 
   // =========================================================
   // API #1: GET /api/roles?search=...&status=ALL|ACTIVE|INACTIVE
+  // Hydrates permissions from GET /api/roles/:id/permissions
   // =========================================================
   const fetchRoles = useCallback(async () => {
     setLoadingRoles(true);
@@ -321,16 +332,37 @@ export function RoleManagementPage({
         params.search = debouncedSearch;
       }
 
+      const headers = getAuthHeaders();
       const res = await api.get(rolesBasePath, {
-        headers: getAuthHeaders(),
+        headers,
         params,
       });
 
       if (res.data?.success !== false) {
         const list = Array.isArray(res.data?.data) ? res.data.data : [];
         const normalized = list.map(normalizeRoleRecord);
-        setRoles(normalized);
-        setTotalRolesCount(Number(res.data?.total ?? normalized.length));
+
+        const hydrated = await Promise.all(
+          normalized.map(async (role) => {
+            if (!role.id || Object.keys(role.permissions).length > 0) {
+              return role;
+            }
+            try {
+              const permsRes = await api.get(`${rolesBasePath}/${role.id}/permissions`, {
+                headers,
+              });
+              return {
+                ...role,
+                permissions: permissionRowsToMap(extractPermissionRows(permsRes.data), true),
+              };
+            } catch {
+              return role;
+            }
+          })
+        );
+
+        setRoles(hydrated);
+        setTotalRolesCount(Number(res.data?.total ?? hydrated.length));
       }
     } catch (err) {
       if (err?.response?.status === 401) {
@@ -352,13 +384,18 @@ export function RoleManagementPage({
   useEffect(() => {
     if (verifying) return;
     let active = true;
-    api.get('/permissions', { headers: getAuthHeaders() })
-      .then((res) => { if (active) setPermissionCatalogue(extractPermissionRows(res.data)); })
+    api
+      .get('/permissions', { headers: getAuthHeaders() })
+      .then((res) => {
+        if (active) setPermissionCatalogue(extractPermissionRows(res.data));
+      })
       .catch((err) => {
         if (err?.response?.status === 401) handleUnauthorized();
         else showToast('error', err?.response?.data?.message || 'Failed to load permission catalogue');
       });
-    return () => { active = false; };
+    return () => {
+      active = false;
+    };
   }, [verifying, getAuthHeaders, handleUnauthorized, showToast]);
 
   // Client-side type filter (ALL | SYSTEM | CUSTOM)
@@ -387,8 +424,6 @@ export function RoleManagementPage({
       description: '',
       permissions: {},
     });
-    setCustomModuleKey('');
-    setCustomActionInputs({});
     setRoleModalOpen(true);
   };
 
@@ -404,8 +439,6 @@ export function RoleManagementPage({
       description: initial.description,
       permissions: initial.permissions,
     });
-    setCustomModuleKey('');
-    setCustomActionInputs({});
     setRoleModalOpen(true);
     setLoadingSingleRole(true);
 
@@ -434,17 +467,41 @@ export function RoleManagementPage({
     }
   };
 
-  // Permission Matrix Helpers
-  const matrixModules = useMemo(() => {
-    const keys = new Set([
-      ...permissionCatalogue.map((p) => String(p.page_key ?? p.pageKey ?? '').toLowerCase()).filter(Boolean),
-      ...Object.keys(roleForm.permissions || {}),
-    ]);
-    return Array.from(keys).map((key) => {
-      const known = STANDARD_MODULES.find((m) => m.key === key);
-      return { key, label: known?.label || key.replace(/_/g, ' ').replace(/\\b\\w/g, (ch) => ch.toUpperCase()), isExtra: !known };
+  // =========================================================
+  // Grouped Permission Matrix Helpers (Only Available Permissions)
+  // =========================================================
+  const availableActionsByModule = useMemo(() => {
+    const map = {};
+    permissionCatalogue.forEach((p) => {
+      const page = String(p.page_key ?? p.pageKey ?? '').trim().toLowerCase();
+      const action = String(p.permission_key ?? p.permissionKey ?? '').trim().toLowerCase();
+      if (!page || !action) return;
+      if (!map[page]) map[page] = [];
+      if (!map[page].includes(action)) map[page].push(action);
     });
-  }, [permissionCatalogue, roleForm.permissions]);
+    return map;
+  }, [permissionCatalogue]);
+
+  const matrixModules = useMemo(() => {
+    const keys = Object.keys(availableActionsByModule);
+    const standardOrder = STANDARD_MODULES.map((m) => m.key);
+    keys.sort((a, b) => {
+      const idxA = standardOrder.indexOf(a);
+      const idxB = standardOrder.indexOf(b);
+      if (idxA !== -1 && idxB !== -1) return idxA - idxB;
+      if (idxA !== -1) return -1;
+      if (idxB !== -1) return 1;
+      return a.localeCompare(b);
+    });
+    return keys.map((key) => {
+      const known = STANDARD_MODULES.find((m) => m.key === key);
+      return {
+        key,
+        label: known?.label || formatActionLabel(key),
+        actions: availableActionsByModule[key] || [],
+      };
+    });
+  }, [availableActionsByModule]);
 
   const togglePermissionAction = (moduleKey, action) => {
     if (roleModalMode === 'VIEW') return;
@@ -469,70 +526,21 @@ export function RoleManagementPage({
 
   const toggleAllModuleActions = (moduleKey) => {
     if (roleModalMode === 'VIEW') return;
+    const available = availableActionsByModule[moduleKey] || [];
+    if (available.length === 0) return;
+
     setRoleForm((prev) => {
       const currentActions = prev.permissions[moduleKey] || [];
-      const hasAllStandard = STANDARD_ACTIONS.every((a) => currentActions.includes(a));
+      const allSelected = available.every((a) => currentActions.includes(a));
       const nextPermissions = { ...prev.permissions };
 
-      if (hasAllStandard) {
+      if (allSelected) {
         delete nextPermissions[moduleKey];
       } else {
-        nextPermissions[moduleKey] = Array.from(
-          new Set([...currentActions, ...STANDARD_ACTIONS])
-        );
+        nextPermissions[moduleKey] = [...available];
       }
       return { ...prev, permissions: nextPermissions };
     });
-  };
-
-  const handleAddCustomModule = () => {
-    if (roleModalMode === 'VIEW') return;
-    const formattedKey = customModuleKey
-      .trim()
-      .toLowerCase()
-      .replace(/\s+/g, '_')
-      .replace(/[^a-z0-9_-]/g, '');
-
-    if (!formattedKey) {
-      showToast('error', 'Enter a valid module key (e.g., reports, inventory).');
-      return;
-    }
-
-    setRoleForm((prev) => {
-      if (prev.permissions[formattedKey]) return prev;
-      return {
-        ...prev,
-        permissions: {
-          ...prev.permissions,
-          [formattedKey]: ['view'],
-        },
-      };
-    });
-    setCustomModuleKey('');
-  };
-
-  const handleAddCustomAction = (moduleKey) => {
-    if (roleModalMode === 'VIEW') return;
-    const rawVal = customActionInputs[moduleKey] || '';
-    const formattedAction = rawVal
-      .trim()
-      .toLowerCase()
-      .replace(/\s+/g, '_')
-      .replace(/[^a-z0-9_-]/g, '');
-
-    if (!formattedAction) return;
-
-    setRoleForm((prev) => {
-      const existing = prev.permissions[moduleKey] || [];
-      return {
-        ...prev,
-        permissions: {
-          ...prev.permissions,
-          [moduleKey]: Array.from(new Set([...existing, formattedAction])),
-        },
-      };
-    });
-    setCustomActionInputs((prev) => ({ ...prev, [moduleKey]: '' }));
   };
 
   // =========================================================
@@ -574,18 +582,18 @@ export function RoleManagementPage({
 
       const selectedPermissionIds = permissionCatalogue
         .filter((p) => {
-          const page = String(p.page_key ?? p.pageKey ?? '').toLowerCase();
-          const action = String(p.permission_key ?? p.permissionKey ?? '').toLowerCase();
+          const page = String(p.page_key ?? p.pageKey ?? '').trim().toLowerCase();
+          const action = String(p.permission_key ?? p.permissionKey ?? '').trim().toLowerCase();
           return (roleForm.permissions[page] || []).includes(action);
         })
         .map((p) => p.id)
         .filter(Boolean);
 
-      await api.put(`${rolesBasePath}/${savedRoleId}/permissions`, {
-        permissionIds: selectedPermissionIds,
-      }, {
-        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-      });
+      await api.put(
+        `${rolesBasePath}/${savedRoleId}/permissions`,
+        { permissionIds: selectedPermissionIds },
+        { headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' } }
+      );
       showToast('success', successMessage);
 
       setRoleModalOpen(false);
@@ -637,7 +645,6 @@ export function RoleManagementPage({
           (nextIsActive ? 'Role activated successfully.' : 'Role deactivated successfully.')
       );
 
-      // Keep the open assigned-users dialog in sync after activation/deactivation.
       setAssignedUsersRole((prev) =>
         prev && prev.id === statusConfirmRole.id
           ? { ...prev, isActive: nextIsActive }
@@ -661,7 +668,7 @@ export function RoleManagementPage({
   };
 
   // =========================================================
-  // API #6: DELETE /api/roles/:id (Allowed for both Custom & Built-in System roles)
+  // API #6: DELETE /api/roles/:id
   // =========================================================
   const handleConfirmDeleteRole = async () => {
     if (!deleteConfirmRole?.id || deletingRole) return;
@@ -691,7 +698,7 @@ export function RoleManagementPage({
   };
 
   // =========================================================
-  // API: GET /api/roles/:id/users (returns data.users)
+  // API: GET /api/roles/:id/users
   // =========================================================
   const loadAssignedUsersForRole = useCallback(
     async (roleId) => {
@@ -701,9 +708,6 @@ export function RoleManagementPage({
         const res = await api.get(`${rolesBasePath}/${roleId}/users`, {
           headers: getAuthHeaders(),
         });
-        // RolesAndPermissionsManagement.js returns:
-        // { success: true, data: { role, users: [...], total } }
-        // Keep support for older APIs that returned data as an array.
         const responseData = res.data?.data;
         const list = Array.isArray(responseData)
           ? responseData
@@ -1407,77 +1411,118 @@ export function RoleManagementPage({
           color: #334155;
         }
 
-        /* PERMISSION MATRIX TABLE */
-        .sf-matrix-wrap {
+        /* GROUPED PERMISSIONS LIST */
+        .sf-perm-groups {
+          display: flex;
+          flex-direction: column;
+          gap: 10px;
+        }
+
+        .sf-perm-group-card {
           border: 1px solid #E2E8F0;
           border-radius: 14px;
-          overflow-x: auto;
+          padding: 12px 14px;
+          background: #FFFFFF;
+          display: flex;
+          flex-direction: column;
+          gap: 10px;
         }
 
-        .sf-matrix-table {
-          width: 100%;
-          border-collapse: collapse;
-          min-width: 620px;
+        .sf-perm-group-head {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          flex-wrap: wrap;
         }
 
-        .sf-matrix-table th {
-          padding: 10px 12px;
-          font-size: 11px;
+        .sf-perm-group-title {
+          font-size: 13.5px;
           font-weight: 800;
-          text-transform: uppercase;
-          letter-spacing: 0.04em;
+          color: #0F172A;
+        }
+
+        .sf-perm-group-key {
+          font-size: 11px;
+          font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
           color: #64748B;
+          margin-left: 8px;
+        }
+
+        .sf-toggle-all-btn {
+          background: #EFF6FF;
+          border: 1px solid #BFDBFE;
+          color: #1D4ED8;
+          font-size: 11.5px;
+          font-weight: 700;
+          padding: 4px 10px;
+          border-radius: 8px;
+          cursor: pointer;
+          transition: all 0.14s ease;
+        }
+
+        .sf-toggle-all-btn:hover {
+          background: #DBEAFE;
+        }
+
+        .sf-toggle-all-btn.is-active {
+          background: #F1F5F9;
+          border-color: #CBD5E1;
+          color: #334155;
+        }
+
+        .sf-perm-actions-grid {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 8px;
+        }
+
+        .sf-perm-toggle-pill {
+          display: inline-flex;
+          align-items: center;
+          gap: 7px;
+          padding: 6px 11px;
+          border-radius: 10px;
+          border: 1px solid #E2E8F0;
           background: #F8FAFC;
-          border-bottom: 1px solid #E2E8F0;
-          text-align: center;
+          color: #334155;
+          font-size: 12px;
+          font-weight: 600;
+          cursor: pointer;
+          transition: all 0.14s ease;
         }
 
-        .sf-matrix-table th:first-child {
-          text-align: left;
+        .sf-perm-toggle-pill:hover:not(:disabled) {
+          border-color: #93C5FD;
+          background: #EFF6FF;
         }
 
-        .sf-matrix-table td {
-          padding: 9px 12px;
-          font-size: 12.5px;
-          border-bottom: 1px solid #F1F5F9;
-          text-align: center;
-          vertical-align: middle;
+        .sf-perm-toggle-pill.is-checked {
+          border-color: #2563EB;
+          background: #EFF6FF;
+          color: #1D4ED8;
         }
 
-        .sf-matrix-table td:first-child {
-          text-align: left;
+        .sf-perm-toggle-pill:disabled {
+          cursor: default;
+          opacity: 0.8;
         }
 
-        .sf-matrix-table tbody tr:last-child td {
-          border-bottom: none;
-        }
-
-        .sf-matrix-table tbody tr:hover {
-          background: #F8FAFC;
-        }
-
-        .sf-check-box {
-          width: 22px;
-          height: 22px;
-          border-radius: 6px;
+        .sf-perm-pill-check {
+          width: 16px;
+          height: 16px;
+          border-radius: 4px;
           border: 1.5px solid #CBD5E1;
           background: #FFFFFF;
           color: #FFFFFF;
           display: inline-flex;
           align-items: center;
           justify-content: center;
-          cursor: pointer;
-          transition: all 0.14s ease;
         }
 
-        .sf-check-box.is-checked {
+        .sf-perm-toggle-pill.is-checked .sf-perm-pill-check {
           background: #2563EB;
           border-color: #2563EB;
-        }
-
-        .sf-check-box:disabled {
-          cursor: default;
-          opacity: 0.85;
         }
 
         /* ASSIGNED USER ROW */
@@ -1949,17 +1994,6 @@ export function RoleManagementPage({
                         </button>
 
                         <div className="sf-act-group">
-                          {/* Assign Users -> GET /api/roles/:id/users & PATCH /api/users/:id/role */}
-                          <button
-                            type="button"
-                            onClick={() => openAssignedUsersModal(role)}
-                            className="sf-act-btn"
-                            title="Manage assigned users"
-                          >
-                            <UserPlus size={14} />
-                          </button>
-
-                          {/* View / Edit Role -> GET /api/roles/:id & PUT /api/roles/:id */}
                           <button
                             type="button"
                             onClick={() => openInspectOrEditRoleModal(role)}
@@ -1973,10 +2007,8 @@ export function RoleManagementPage({
                             {role.isSystem ? <Shield size={14} /> : <Edit3 size={14} />}
                           </button>
 
-                          {/* Activate / Deactivate -> PATCH /api/roles/:id/status */}
                           <button
                             type="button"
-                            // System roles may be activated, but remain protected from deactivation.
                             disabled={
                               role.isActive && (role.isSystem || role.assignedUsers > 0)
                             }
@@ -1997,7 +2029,6 @@ export function RoleManagementPage({
                             <Power size={14} />
                           </button>
 
-                          {/* Delete Role -> DELETE /api/roles/:id (Allowed for both built-in and custom roles when unassigned) */}
                           <button
                             type="button"
                             disabled={role.assignedUsers > 0}
@@ -2058,7 +2089,7 @@ export function RoleManagementPage({
                 <p style={{ margin: '2px 0 0 0', fontSize: '12px', color: '#64748B' }}>
                   {roleModalMode === 'VIEW'
                     ? 'System roles are protected and cannot be modified.'
-                    : 'Role names are automatically normalized to uppercase. Select allowed actions per module.'}
+                    : 'Role names are automatically normalized to uppercase. Toggle available permissions per module.'}
                 </p>
               </div>
 
@@ -2123,216 +2154,77 @@ export function RoleManagementPage({
                 </div>
               </div>
 
-              {/* PERMISSIONS MATRIX */}
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: '10px',
-                    flexWrap: 'wrap',
-                  }}
-                >
-                  <span style={{ fontSize: '12px', fontWeight: 800, color: '#334155' }}>
-                    Module Permissions Matrix ({countPermissionGrants(roleForm.permissions)}{' '}
-                    selected)
-                  </span>
+              {/* GROUPED PERMISSIONS (ONLY AVAILABLE PERMISSIONS) */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                <span style={{ fontSize: '12px', fontWeight: 800, color: '#334155' }}>
+                  Available Permissions ({countPermissionGrants(roleForm.permissions)} selected)
+                </span>
 
-                  {roleModalMode !== 'VIEW' && (
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                      <input
-                        type="text"
-                        value={customModuleKey}
-                        onChange={(e) => setCustomModuleKey(e.target.value)}
-                        placeholder="Add custom module key..."
-                        className="sf-control"
-                        style={{ height: '32px', width: '185px', fontSize: '12px' }}
-                      />
-                      <button
-                        type="button"
-                        onClick={handleAddCustomModule}
-                        className="sf-icon-btn"
-                        style={{ height: '32px', padding: '0 10px', fontSize: '12px' }}
-                      >
-                        <Plus size={13} />
-                        <span>Module</span>
-                      </button>
-                    </div>
-                  )}
-                </div>
+                {matrixModules.length === 0 ? (
+                  <div
+                    style={{
+                      padding: '20px',
+                      borderRadius: '12px',
+                      border: '1px dashed #CBD5E1',
+                      textAlign: 'center',
+                      fontSize: '12.5px',
+                      color: '#64748B',
+                    }}
+                  >
+                    No available permissions loaded from the server yet.
+                  </div>
+                ) : (
+                  <div className="sf-perm-groups">
+                    {matrixModules.map((mod) => {
+                      const modActions = roleForm.permissions[mod.key] || [];
+                      const allSelected =
+                        mod.actions.length > 0 &&
+                        mod.actions.every((a) => modActions.includes(a));
 
-                <div className="sf-matrix-wrap">
-                  <table className="sf-matrix-table">
-                    <thead>
-                      <tr>
-                        <th>Module</th>
-                        {STANDARD_ACTIONS.map((act) => (
-                          <th key={act}>{act}</th>
-                        ))}
-                        <th>Custom / Extra Actions</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {matrixModules.map((mod) => {
-                        const modActions = roleForm.permissions[mod.key] || [];
-                        const extraActions = modActions.filter(
-                          (a) => !STANDARD_ACTIONS.includes(a)
-                        );
+                      return (
+                        <div key={mod.key} className="sf-perm-group-card">
+                          <div className="sf-perm-group-head">
+                            <div>
+                              <span className="sf-perm-group-title">{mod.label}</span>
+                              <span className="sf-perm-group-key">{mod.key}</span>
+                            </div>
 
-                        return (
-                          <tr key={mod.key}>
-                            <td>
-                              <div
-                                style={{
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  justifyContent: 'space-between',
-                                  gap: '8px',
-                                }}
+                            {roleModalMode !== 'VIEW' && mod.actions.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => toggleAllModuleActions(mod.key)}
+                                className={`sf-toggle-all-btn ${allSelected ? 'is-active' : ''}`}
                               >
-                                <div>
-                                  <div style={{ fontWeight: 700, color: '#0F172A' }}>
-                                    {mod.label}
-                                  </div>
-                                  <div
-                                    style={{
-                                      fontSize: '10.5px',
-                                      fontFamily: 'monospace',
-                                      color: '#64748B',
-                                    }}
-                                  >
-                                    {mod.key}
-                                  </div>
-                                </div>
+                                {allSelected ? 'Clear All' : 'Toggle All'}
+                              </button>
+                            )}
+                          </div>
 
-                                {roleModalMode !== 'VIEW' && (
-                                  <button
-                                    type="button"
-                                    onClick={() => toggleAllModuleActions(mod.key)}
-                                    style={{
-                                      background: 'none',
-                                      border: 'none',
-                                      fontSize: '11px',
-                                      fontWeight: 700,
-                                      color: '#2563EB',
-                                      cursor: 'pointer',
-                                      padding: 0,
-                                    }}
-                                  >
-                                    Toggle All
-                                  </button>
-                                )}
-                              </div>
-                            </td>
-
-                            {Array.from(new Set([
-                              ...permissionCatalogue
-                                .filter((p) => String(p.page_key ?? p.pageKey ?? '').toLowerCase() === mod.key)
-                                .map((p) => String(p.permission_key ?? p.permissionKey ?? '').toLowerCase()),
-                              ...modActions,
-                            ])).map((act) => {
+                          <div className="sf-perm-actions-grid">
+                            {mod.actions.map((act) => {
                               const checked = modActions.includes(act);
                               return (
-                                <td key={act}>
-                                  <button
-                                    type="button"
-                                    disabled={roleModalMode === 'VIEW'}
-                                    onClick={() => togglePermissionAction(mod.key, act)}
-                                    className={`sf-check-box ${checked ? 'is-checked' : ''}`}
-                                    aria-label={`${mod.label} ${act}`}
-                                  >
-                                    {checked && <Check size={13} strokeWidth={3} />}
-                                  </button>
-                                </td>
+                                <button
+                                  key={act}
+                                  type="button"
+                                  disabled={roleModalMode === 'VIEW'}
+                                  onClick={() => togglePermissionAction(mod.key, act)}
+                                  className={`sf-perm-toggle-pill ${checked ? 'is-checked' : ''}`}
+                                  aria-label={`${mod.label} ${act}`}
+                                >
+                                  <span className="sf-perm-pill-check">
+                                    {checked && <Check size={11} strokeWidth={3} />}
+                                  </span>
+                                  <span>{formatActionLabel(act)}</span>
+                                </button>
                               );
                             })}
-
-                            <td>
-                              <div
-                                style={{
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  justifyContent: 'center',
-                                  gap: '4px',
-                                  flexWrap: 'wrap',
-                                }}
-                              >
-                                {extraActions.map((ext) => (
-                                  <span
-                                    key={ext}
-                                    className="sf-code-badge"
-                                    style={{
-                                      display: 'inline-flex',
-                                      alignItems: 'center',
-                                      gap: '4px',
-                                    }}
-                                  >
-                                    <span>{ext}</span>
-                                    {roleModalMode !== 'VIEW' && (
-                                      <button
-                                        type="button"
-                                        onClick={() => togglePermissionAction(mod.key, ext)}
-                                        style={{
-                                          background: 'none',
-                                          border: 'none',
-                                          padding: 0,
-                                          cursor: 'pointer',
-                                          color: '#1D4ED8',
-                                          display: 'inline-flex',
-                                        }}
-                                      >
-                                        <X size={11} />
-                                      </button>
-                                    )}
-                                  </span>
-                                ))}
-
-                                {roleModalMode !== 'VIEW' && (
-                                  <div style={{ display: 'inline-flex', gap: '3px' }}>
-                                    <input
-                                      type="text"
-                                      value={customActionInputs[mod.key] || ''}
-                                      onChange={(e) =>
-                                        setCustomActionInputs((prev) => ({
-                                          ...prev,
-                                          [mod.key]: e.target.value,
-                                        }))
-                                      }
-                                      onKeyDown={(e) => {
-                                        if (e.key === 'Enter') {
-                                          e.preventDefault();
-                                          handleAddCustomAction(mod.key);
-                                        }
-                                      }}
-                                      placeholder="+action"
-                                      className="sf-control"
-                                      style={{
-                                        height: '26px',
-                                        width: '74px',
-                                        fontSize: '11px',
-                                        padding: '0 6px',
-                                      }}
-                                    />
-                                    <button
-                                      type="button"
-                                      onClick={() => handleAddCustomAction(mod.key)}
-                                      className="sf-act-btn"
-                                      style={{ width: '26px', height: '26px' }}
-                                      title="Add custom action"
-                                    >
-                                      <Plus size={12} />
-                                    </button>
-                                  </div>
-                                )}
-                              </div>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -2403,7 +2295,6 @@ export function RoleManagementPage({
             </div>
 
             <div className="sf-modal-body">
-              {/* Assign User Form -> PATCH /api/users/:id/role */}
               {assignedUsersRole.isActive ? (
                 <form
                   onSubmit={handleAssignUserToRole}
@@ -2484,7 +2375,6 @@ export function RoleManagementPage({
                 </div>
               )}
 
-              {/* Assigned Users List -> GET /api/roles/:id/users */}
               {loadingAssignedUsers ? (
                 <div
                   style={{

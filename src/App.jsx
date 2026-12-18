@@ -2,6 +2,7 @@ import React, { useEffect } from "react";
 import { Routes, Route, Navigate, useNavigate } from "react-router-dom";
 import { ShieldCheck, Mail } from "lucide-react";
 
+import StockManagementPage from "./pages/StockManagementPage.jsx";
 import LoginPage from "./pages/LoginPage.jsx";
 import DashboardPage from "./pages/DashboardPage.jsx";
 import LeadsPage from "./pages/LeadManagementPage.jsx";
@@ -100,6 +101,7 @@ function AppRoutes() {
   return (
     <Routes>
       <Route path="/login" element={<LoginPage />} />
+      <Route path="/stock-management" element={<StockManagementPage />} />
       <Route path="/no-access" element={<NoWorkspaceAccessPage />} />
       <Route path="/dashboard" element={<ProtectedPage page="dashboard"><DashboardPage /></ProtectedPage>} />
       <Route path="/leads" element={<ProtectedPage page="leads"><LeadsPage /></ProtectedPage>} />

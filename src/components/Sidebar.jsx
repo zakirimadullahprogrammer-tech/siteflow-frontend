@@ -17,6 +17,7 @@ import {
   PackageCheck,
   ShoppingCart,
   Building2,
+  Boxes,
   Settings,
   ChevronLeft,
   ChevronRight,
@@ -177,6 +178,12 @@ export const DEFAULT_SIDEBAR_ITEMS = [
         path: "/procurement/vendors",
         icon: Building2,
       },
+      {
+        id: "stock-management",
+        label: "Stock Management",
+        path: "/stock-management",
+        icon: Boxes,
+      },
     ],
   },
 ];
@@ -189,6 +196,7 @@ const SIDEBAR_PERMISSION_MAP = {
   "payment-receipts": "payments",
   "vendor-management": "vendors",
   "purchase-orders": "purchase_orders",
+  "stock-management": "stock",
   budget: "budgets",
 };
 
@@ -197,9 +205,46 @@ const SIDEBAR_PERMISSION_MAP = {
 // ============================================================
 
 function hasPagePermission(permissions, pageKey, action = "view") {
-  return (
-    Array.isArray(permissions?.[pageKey]) &&
-    permissions[pageKey].includes(action)
+  if (!permissions || !pageKey || !action) return false;
+
+  const normalizedAction = String(action).toLowerCase();
+  const permissionName = `${pageKey}.${normalizedAction}`;
+
+  // Supports a flat permission list, e.g. ["stock.view", "stock.create"].
+  if (Array.isArray(permissions)) {
+    return permissions.some(
+      (permission) =>
+        String(permission).toLowerCase() === permissionName
+    );
+  }
+
+  // Supports the nested format: { stock: ["view", "create"] }.
+  const pagePermissions = permissions[pageKey];
+
+  if (Array.isArray(pagePermissions)) {
+    return pagePermissions.some(
+      (permission) =>
+        String(permission).toLowerCase() === normalizedAction ||
+        String(permission).toLowerCase() === permissionName
+    );
+  }
+
+  // Supports the object format: { stock: { view: true } }.
+  if (
+    pagePermissions &&
+    typeof pagePermissions === "object" &&
+    !Array.isArray(pagePermissions)
+  ) {
+    return Boolean(
+      pagePermissions[normalizedAction] ??
+      pagePermissions[normalizedAction.toUpperCase()]
+    );
+  }
+
+  // Supports flattened boolean maps: { "stock.view": true }.
+  return Boolean(
+    permissions[permissionName] ??
+    permissions[`${pageKey}.${normalizedAction.toUpperCase()}`]
   );
 }
 
